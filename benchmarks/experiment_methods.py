@@ -111,6 +111,24 @@ class ExperimentMethod:
         self.workspace_bytes = (self.pipeline.workspace_bytes if self.pipeline else 0)
         if self.raw is not None:
             self.workspace_bytes += self.raw.workspace_bytes
+            if self.pipeline is not None:
+                # External outputs are copied into the canonical adapter's buffers.
+                self.workspace_bytes += sum(t.numel()*t.element_size()
+                                            for t in (self.raw.scores, self.raw.ids))
+
+    def memory_footprint(self):
+        """Per-method explicit buffers, not allocator reservation or hardware traffic."""
+        selected = self.raw if self.raw_only else self.pipeline
+        score_bytes = selected.scores.numel()*selected.scores.element_size()
+        id_bytes = selected.ids.numel()*selected.ids.element_size()
+        input_bytes = self.logits.numel()*self.logits.element_size()
+        sampler_bytes = 0 if self.raw_only else sum(t.numel()*t.element_size() for t in (
+            self.randoms, self.pipeline.probabilities, self.pipeline.cdf, self.pipeline.sampled_ids))
+        return dict(selection_score_bytes=score_bytes, selection_id_bytes=id_bytes,
+                    selection_output_bytes=score_bytes+id_bytes,
+                    selection_index_bytes=selected.ids.element_size(),
+                    explicit_selection_bytes=input_bytes+score_bytes+id_bytes+self.workspace_bytes,
+                    sampler_buffer_bytes=sampler_bytes)
 
     def operation(self, scope):
         if self.raw_only:

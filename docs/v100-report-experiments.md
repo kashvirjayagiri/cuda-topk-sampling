@@ -1,5 +1,57 @@
 # V100 follow-up experiments for the final report
 
+## CARC counter restrictions and permitted artifacts
+
+CARC denied hardware performance-counter access. The default `--stage all` now
+skips Nsight Compute and collects device documentation plus five short Nsight
+Systems traces instead. This does not change the 35,712-sample latency plan.
+`--counters` explicitly opts back into Compute only if access becomes available.
+No permission changes or privileged commands are attempted.
+
+Every stage, including smoke, writes:
+
+- `hardware/gpu_info.json` and `gpu_info.md`: actual visible-device memory and L2
+  capacity, SM/warp counts and thread/block/register/shared-memory limits from
+  `cudaGetDeviceProperties`. Reported clock values are not measured run clocks.
+- `hardware/compiled_kernel_resources.csv` and raw `.resources.txt` dumps:
+  registers/thread, static shared memory/block, stack and local allocations from
+  `cuobjdump` for the exact project, Faiss and RadiK binaries. These include
+  compiled functions that may not execute. Missing extraction is reported in
+  `hardware_warnings` and `hardware_status` in `suite.json`, never replaced by zero.
+  An otherwise successful run ends with `documentation_incomplete` (exit 2) if
+  this extraction was incomplete; measurements are retained.
+- Per-case `summary.csv`: input, selected scores/IDs, index width, explicit
+  selector workspace, combined explicit selection footprint, and separate sampler
+  buffers. These are per-method allocation sizes, not DRAM traffic or whole-process
+  memory use. Graph pools, internal library temporaries and allocator reservation
+  are excluded; the eviction buffer is recorded separately in metadata.
+
+The profile/all stage traces hierarchical, radix, bare PyTorch, Faiss and RadiK
+on `01_everyday`, B=32,k=100, warm, eager. Each trace captures 20 selections after
+setup/warmup. This is one representative diagnostic case, not five extra latency
+sweeps and not evidence for B=1 behavior. The outputs are `.nsys-rep`, `.sqlite`,
+`nsys-*-stats_*.csv` summaries of kernels/CUDA APIs/copies, `kernel_timeline.csv`,
+and `timeline_coverage.json`. The timeline CSV contains launch timestamps,
+durations, grids/blocks, and registers/static/dynamic shared memory when the
+installed Systems version exports them, including observed PyTorch kernels.
+Inspect the report timeline for CPU launch gaps, synchronization and copies;
+kernel gaps alone do not diagnose a stall cause. Resource limits are not achieved
+occupancy, and allocated local/stack memory is not measured spill traffic.
+
+**Unavailable evidence:** actual L1/L2 hit rates, kernel DRAM traffic/bandwidth,
+achieved occupancy and warp stalls. H3's traffic mechanism remains **untested**;
+report warm/evicted latency sensitivity separately. Capacity-fit arguments and
+static resources can support explanations, not prove a cache or occupancy cause.
+
+`--no-systems` intentionally omits traces. If requested Systems collection fails
+or the tool is absent, the suite reports `profiling_incomplete`; valid latency
+results remain usable. Counter collection intentionally skipped by default is
+not a failure. Use `--stage profile` to retry diagnostics without repeating latency.
+
+Sources: [CUDA device properties](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-runtime-api/structcudaDeviceProp.html),
+[CUDA binary resource reports](https://docs.nvidia.com/cuda/archive/12.9.2/cuda-binary-utilities/index.html),
+[Systems trace summaries](https://docs.nvidia.com/nsight-systems/AnalysisGuide/).
+
 
 ## Cost audit and focused default
 
@@ -20,7 +72,7 @@ first of six large timing sweeps, not stuck in Nsight.
 |---|---|---|
 | Does our selection compete with libraries? | All 10 real groups; B={1,32}, k={10,100}; one predetermined row window per B; 3 runs x 31 samples; 10 warmups. Graph: hierarchical/radix/torch_raw/faiss_raw. Eager: same four + radik_raw. Warm cache only. | Full sort; PyTorch/Faiss/RadiK tie-adapter timings; sampling pipelines; k=1/50; B=8; 16 synthetic datasets. |
 | Does cache state matter? | `01_everyday`, the same four B/k cases, hierarchical/radix/torch_raw, both warm/evicted, graph, 3 runs x 31 samples. | Evicting every method for every dataset. |
-| What limits the kernels? | Warm hierarchical/radix/torch_raw at (1,10) and (32,100), plus evicted hierarchical at (1,10): 7 reports. Nine selected counters and LaunchStats. | Full instruction/stall/source metrics; all external adapters; blanket Systems tracing. |
+| What can explain behavior without counters? | Device limits, compiled resources, footprints; five short Systems traces at B=32,k=100 for all focused eager methods. | Compute counters, achieved occupancy/traffic/stall claims, full-grid tracing. |
 | Is output correct? | Existing tie/extrema/partial-tile and changed-input tests; validation on every measured input. | Nothing essential. |
 
 The four B/k combinations separate batch and k effects; using only two diagonal
@@ -52,7 +104,7 @@ for an unresolved bottleneck. Extra measurements need a specific report question
 
 The broad suite remains available with `--protocol full`; it is **not needed
 for the current report scope**. Full counter collection requires
-`--profile-detail full`; Systems tracing requires `--systems`.
+`--counters --profile-detail full`; Systems tracing is on by default for profile/all.
 Builds are reused only when recorded source/compiler and library hashes match.
 Each stage reports elapsed time. `--dry-run` prints the planned jobs/counts
 without creating files or allocating a GPU.
@@ -230,9 +282,9 @@ groups, windows or 101 event samples as independent GPU allocations.
   captured operations again after changing input contents at the same address.
 - Do not use cross-GPU paper timings or mix new V100 runs with P100 results.
 
-## Nsight collection and interpretation
+## Optional hardware-counter collection (blocked on CARC)
 
-The focused suite profiles selection on `01_everyday`: six warm profiles for
+With explicit `--counters`, the focused suite profiles selection on `01_everyday`: six warm profiles for
 hierarchical/radix/bare PyTorch at (B=1,k=10) and (B=32,k=100), plus the evicted
 hierarchical (B=1,k=10) cache control. It captures all selector kernels within
 `report_target`, collecting DRAM bytes, L2 sectors/hit rate, duration, achieved
@@ -264,10 +316,9 @@ the per-kernel tables for bottlenecks. Nsight replay timings are instrumented an
 **must not replace** unprofiled latency CSVs. Memcpy/memset and CPU gaps are visible
 in Systems; Compute kernel sums alone undercount RadiK's eager API cost.
 
-If `ERR_NVGPUCTRPERM` appears, latency experiments can still run. Ask CARC staff
-whether performance-counter access can be enabled for the allocated session;
-do not report unavailable counters. The suite records profiling as incomplete. With `--systems`, it attempts
-Systems tracing independently. It does not silently claim success.
+If an opt-in counter run encounters `ERR_NVGPUCTRPERM`, latency results remain
+usable and counter collection is recorded as incomplete. Default runs avoid this
+known permission failure and attempt Systems tracing independently.
 
 Sources: [Nsight profiling/cache guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/),
 [current GPU support table](https://docs.nvidia.com/nsight-compute/ReleaseNotes/),
@@ -293,11 +344,11 @@ python scripts/run_report_suite.py --stage smoke
 # Reuses a matching build and generates comparison/hypothesis tables.
 python scripts/run_report_suite.py --stage latency
 
-# Separate diagnostics: requires the cluster's V100-compatible profiler tools.
+# Separate counter-free diagnostics; does not repeat latency experiments.
 python scripts/run_report_suite.py --stage profile
 ```
 
-For one command that runs focused timing and targeted profiling in order:
+For one command that runs focused timing, hardware documentation and Systems traces:
 
 ```bash
 python scripts/run_report_suite.py --stage all
@@ -313,7 +364,8 @@ Only if additional claims justify the cost:
 
 ```bash
 python scripts/run_report_suite.py --protocol full --stage latency
-python scripts/run_report_suite.py --stage profile --profile-detail full --systems
+# Only after counter access is available:
+python scripts/run_report_suite.py --stage profile --counters --profile-detail full
 ```
 
 The script prints its unique results directory immediately. Detailed progress
@@ -344,8 +396,10 @@ with one B, k, input file and cache policy. Raw methods deliberately reject pipe
 Keep each results directory intact: `suite.json`, logs, per-run `metadata.json`,
 `summary.csv`, compressed individual samples, `paired_comparisons.csv`,
 `aggregate_comparisons.csv`, `cache_effect.csv`, `hypotheses.json`,
-`hypothesis_outcomes.md`, `timing_variability.csv`, `.ncu-rep`, raw profiler CSVs, `profile_totals.csv`, and
-`.nsys-rep`. Metadata records source/library/input hashes and the complete environment.
+`hypothesis_outcomes.md`, `timing_variability.csv`, `hardware/`, `.nsys-rep`, `.sqlite`,
+Systems stats CSVs, `kernel_timeline.csv`, and `timeline_coverage.json`.
+Opt-in counter runs additionally save `.ncu-rep`, raw counter CSVs and `profile_totals.csv`.
+Metadata records source/library/input hashes and the complete environment.
 No report claims should be filled in until the V100 run succeeds.
 
 Local validation so far: CPU analysis/validation tests, Python compilation and

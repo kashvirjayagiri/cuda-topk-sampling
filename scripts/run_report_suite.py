@@ -64,6 +64,10 @@ def profile_jobs(protocol):
             for m in ("hierarchical","radix","torch_raw")] + [(1,10,"hierarchical","evict")]
 
 
+def systems_methods(protocol):
+    return FOCUSED_EAGER if protocol == "focused" else EAGER
+
+
 def build_fingerprint(version):
     digest = hashlib.sha256(version.encode())
     for folder in ("src", "include", "third_party"):
@@ -79,7 +83,7 @@ def build_fingerprint(version):
 
 
 def library_hashes():
-    names = ("libshared_comparison_python.so", "libradik_reference.so", "libfaiss_reference.so")
+    names = ("libshared_comparison_python.so", "libradik_reference.so", "libfaiss_reference.so", "report_device_info")
     return {name: hashlib.sha256((ROOT/"build"/name).read_bytes()).hexdigest()
             for name in names if (ROOT/"build"/name).is_file()}
 
@@ -95,7 +99,9 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="Print exact plan and timed-call count without using a GPU")
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--profile-detail", choices=["targeted", "full"], default="targeted")
-    p.add_argument("--systems", action="store_true", help="Also collect Systems traces if launch gaps need investigation")
+    p.add_argument("--counters", action="store_true", help="Opt in to Nsight Compute only when hardware counters are permitted")
+    p.add_argument("--systems", action=argparse.BooleanOptionalAction, default=True,
+                   help="Collect counter-free Systems traces in profile/all stages (default on)")
     p.add_argument("--ncu", default=os.environ.get("NCU", "ncu"))
     p.add_argument("--nsys", default=os.environ.get("NSYS", "nsys"))
     args = p.parse_args()
@@ -110,7 +116,9 @@ def main():
         print(json.dumps(dict(protocol=args.protocol, stage=args.stage,
             latency_jobs=plan if args.stage in ("latency","all") else [],
             timed_samples=timed_sample_count(plan,args.repetitions) if args.stage in ("latency","all") else 0,
-            ncu_targets=profile_jobs(args.protocol) if args.stage in ("profile","all") else [],
+            hardware_documentation=True,
+            ncu_targets=profile_jobs(args.protocol) if args.counters and args.stage in ("profile","all") else [],
+            systems_targets=systems_methods(args.protocol) if args.systems and args.stage in ("profile","all") else [],
             note="Counts exclude setup, correctness checks, warmups and cache conditioning."), indent=2))
         return
     os.chdir(ROOT)
@@ -124,7 +132,10 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     print(f"Output: {output}\nGPU: {gpu.name}\nPython: {sys.executable}", flush=True)
     state = dict(status="running", gpu=gpu.name, protocol=args.protocol, steps=[],
-                 repetitions=args.repetitions, windows=args.windows)
+                 repetitions=args.repetitions, windows=args.windows,
+                 counters="requested" if args.counters and args.stage in ("profile", "all") else "not_collected",
+                 counter_note="CARC counter restrictions: default run does not attempt hardware counters; no cache/traffic/occupancy/stall claims.",
+                 systems_requested=args.systems and args.stage in ("profile", "all"))
     if args.stage in ("latency","all"):
         state["planned_timed_samples"] = timed_sample_count(plan,args.repetitions)
         print(f"Protocol {args.protocol}: {state['planned_timed_samples']:,} timed samples", flush=True)
@@ -136,12 +147,15 @@ def main():
         print(f"[{label}] {' '.join(map(str, command))}", flush=True)
         log = output/(label+".log")
         started = time.monotonic()
+        state["active_step"] = label
+        save()
         with log.open("w") as f:
             result = subprocess.run(list(map(str, command)), stdout=f, stderr=subprocess.STDOUT)
         step = dict(step=label, command=list(map(str, command)), returncode=result.returncode, log=str(log),
                     elapsed_seconds=round(time.monotonic()-started, 3))
         print(f"[{label}] finished in {step['elapsed_seconds']:.1f}s", flush=True)
         state["steps"].append(step)
+        state["active_step"] = None
         save()
         if result.returncode:
             print(log.read_text()[-6000:], flush=True)
@@ -160,11 +174,15 @@ def main():
         stamp = ROOT/"build/report-build.json"
         saved = json.loads(stamp.read_text()) if stamp.exists() else {}
         hashes = library_hashes()
-        if not args.rebuild and len(hashes) == 3 and saved == dict(fingerprint=fingerprint, libraries=hashes):
+        if not args.rebuild and len(hashes) == 4 and saved == dict(fingerprint=fingerprint, libraries=hashes):
             print("Build unchanged: reusing verified library files", flush=True)
         else:
             execute("build", ["bash", "scripts/build_experiment_references.sh"])
             stamp.write_text(json.dumps(dict(fingerprint=fingerprint, libraries=library_hashes()),indent=2)+"\n")
+        execute("hardware", [python, "benchmarks/collect_report_hardware.py", output/"hardware"])
+        hardware = json.loads((output/"hardware/gpu_info.json").read_text())
+        state["hardware_status"] = hardware["status"]
+        state["hardware_warnings"] = hardware["warnings"]
         # Always run both preflights, including before profiler collection.
         smoke_graph = FOCUSED_GRAPH if args.protocol == "focused" else GRAPH
         smoke_eager = FOCUSED_EAGER if args.protocol == "focused" else EAGER
@@ -187,7 +205,9 @@ def main():
             execute("analysis", [python, "benchmarks/analyze_report_experiments.py", output, "--protocol", args.protocol])
         if args.stage in ("profile", "all"):
             profile_errors = []
-            if not shutil.which(args.ncu):
+            if not args.counters:
+                print("Hardware counters skipped (CARC default); collecting permitted documentation/timelines.", flush=True)
+            elif not shutil.which(args.ncu):
                 profile_errors.append("ncu not found; set NCU to a V100-compatible Nsight Compute executable")
             else:
                 ncu_version = subprocess.check_output([args.ncu, "--version"], text=True)
@@ -218,17 +238,29 @@ def main():
                             subprocess.run([args.ncu, "--import", report, "--page", "raw", "--csv"], stdout=f, check=True)
             # Systems tracing can still work if performance counters are restricted.
             if args.systems and shutil.which(args.nsys):
-                for method in ("hierarchical", "radix", "torch_raw", "pytorch", "faiss_raw", "radik_raw"):
+                for method in systems_methods(args.protocol):
                     label = f"nsys-{method}"
-                    cmd = [args.nsys, "profile", "--trace=cuda,nvtx,osrt", "--sample=none", "--cpuctxsw=none",
+                    cmd = [args.nsys, "profile", "--trace=cuda,nvtx,osrt", "--sample=none", "--cpuctxsw=none", "--export=sqlite",
                            "--capture-range=cudaProfilerApi", "--capture-range-end=stop", "-o", output/label,
                            *runner, "--data", "data/logits/distilgpt2/01_everyday.pt", "--methods", method,
                            "--batch-sizes", "32", "--k", "100", "--cache", "warm", "--timing", "eager",
                            "--profile", "--profile-repeat", "20", "--output", output/label]
-                    if not execute(label, cmd, required=False): profile_errors.append(label+" failed")
+                    if not execute(label, cmd, required=False):
+                        profile_errors.append(label+" failed")
+                        continue
+                    if not (output/(label+".sqlite")).is_file() or not (output/(label+".nsys-rep")).is_file():
+                        profile_errors.append(label+" missing report/SQLite export")
+                        continue
+                    stats = [args.nsys, "stats", "--report", "cuda_gpu_kern_sum,cuda_api_sum,cuda_gpu_mem_time_sum",
+                             "--format", "csv", "--output", str(output/(label+"-stats")), str(output/(label+".sqlite"))]
+                    if not execute(label+"-stats", stats, required=False):
+                        profile_errors.append(label+" stats export failed; inspect report directly")
             elif args.systems:
                 profile_errors.append("nsys not found; tracing not collected")
             state["profile_errors"] = profile_errors
+            if list(output.glob("nsys-*.sqlite")):
+                if not execute("timeline-analysis", [python, "benchmarks/summarize_report_timelines.py", output], required=False):
+                    profile_errors.append("timeline-analysis failed; inspect raw Systems reports")
             if list(output.glob("ncu-*.csv")):
                 if not execute("profile-analysis", [python, "benchmarks/summarize_report_profiles.py", output], required=False):
                     profile_errors.append("profile-analysis failed; inspect raw CSVs")
@@ -239,6 +271,10 @@ def main():
                 state["status"] = "complete"
         else:
             state["status"] = "complete"
+        if state["status"] == "complete" and hardware["status"] != "complete":
+            state["status"] = "documentation_incomplete"
+            print("Measurements remain usable. Hardware documentation incomplete: " +
+                  "; ".join(hardware["warnings"]), flush=True)
     except BaseException as exc:
         state.update(status="failed", error=str(exc))
         raise

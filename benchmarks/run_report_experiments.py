@@ -154,8 +154,8 @@ def run(args):
                 library_sha256=sha256(args.library), radik_library_sha256=sha256(args.radik_library),
                 faiss_library_sha256=sha256(ROOT/"build/libfaiss_reference.so"),
                 timing_note="CUDA event interval includes dispatch/host-sync gaps in eager mode. Wall includes event and sync overhead.",
-                cache_note="Warm = same operation immediately beforehand. Evict = read/write >=4x device L2, >=64MiB beforehand. Neither guarantees residency; verify counters.",
-                memory_note="Explicit selector workspace only; excludes graph pools, library internal temporary storage and allocator reservation.",
+                cache_note="Warm = same operation immediately beforehand. Evict = read/write >=4x device L2, >=64MiB beforehand. Neither proves cache residency; counter-free runs measure latency sensitivity only.",
+                memory_note="Per-method explicit_selection_bytes = input + selected scores/IDs + workspace. Sampler buffers and eviction buffer reported separately. Excludes graph pools, library internal temporary storage, allocator reservation, and other simultaneously allocated methods. Byte counts are not DRAM traffic.",
                 raw_contract="Sorted exact values and unique original IDs, arbitrary boundary tie IDs; int32/int64 native indices retained.",
                 canonical_contract="Descending score, ascending original ID; shared FP32 sampler, T=1; all repair/copies included.",
                 random_note="Uniforms conditioned away from CDF boundaries for numerical validation, not sampling-distribution evidence.")
@@ -212,7 +212,9 @@ def run(args):
                                     stream.synchronize()
                                     torch.cuda.profiler.stop()
                                     validate_method(methods[name], expected, window, u, stream)
-                                    meta["profile_case"] = dict(**case, method=name, scope=args.scope, cache=policy)
+                                    meta["profile_case"] = dict(**case, method=name, scope=args.scope, cache=policy,
+                                        profile_repeat=args.profile_repeat, workspace_bytes=methods[name].workspace_bytes,
+                                        **methods[name].memory_footprint())
                                 else:
                                     for policy in args.cache:
                                         samples = measure(operations, stream, conditioner, policy, args.warmup,
@@ -222,6 +224,7 @@ def run(args):
                                                 contract="raw" if methods[name].raw_only else "canonical",
                                                 correctness="passed", repetitions=args.repetitions,
                                                 workspace_bytes=methods[name].workspace_bytes,
+                                                **methods[name].memory_footprint(),
                                                 **timing_stats(values["event_us"]),
                                                 wall_median_us=float(np.median(values["wall_us"])))
                                             if writer is None:

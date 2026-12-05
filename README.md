@@ -5,6 +5,7 @@ EE 451: compare CUDA full sort, hierarchical Top-k, radix Top-k, and a PyTorch T
 **Final-report follow-up:** [V100 hypotheses, optimized references, cache experiments and Nsight commands](docs/v100-report-experiments.md).
 Request a V100 and run `python scripts/run_report_suite.py --stage smoke` from the updated checkout in your GPU JupyterLab terminal. The follow-up adds pinned Faiss BlockSelect and RadiK references; GPU validation is required before using new results.
 The default is now a focused report protocol: 35,712 timed calls, reusing the existing full-sort/pipeline evidence. Preview with `python scripts/run_report_suite.py --stage all --dry-run`; the much larger exploratory sweep requires `--protocol full`.
+CARC hardware counters are restricted: the default full run collects GPU limits, compiled kernel resources, per-method memory footprints and five short Nsight Systems timelines. It skips Nsight Compute unless `--counters` is supplied. See [permitted artifacts and commands](docs/v100-report-experiments.md#carc-counter-restrictions-and-permitted-artifacts). Retry just diagnostics with `--stage profile`; use `--no-systems` to intentionally omit timelines.
 
 ## Dataset instructions
 

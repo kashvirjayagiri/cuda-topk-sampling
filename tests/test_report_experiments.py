@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import subprocess
+import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -12,7 +13,9 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"benchmarks"))
-from experiment_methods import validate_raw
+from experiment_methods import ExperimentMethod, validate_raw
+from collect_report_hardware import parse_resources
+from summarize_report_timelines import kernel_records
 from run_report_experiments import parse_args, method_scopes
 from analyze_report_experiments import pair, equal_workload_geomean, hypothesis_results
 from summarize_report_profiles import parse_report, aggregate
@@ -29,6 +32,75 @@ def row(method="hierarchical", latency=10, **changes):
 
 
 class ReportTests(unittest.TestCase):
+    def test_default_full_run_has_no_counter_jobs(self):
+        script = Path(__file__).resolve().parents[1]/"scripts/run_report_suite.py"
+        command = [sys.executable, str(script), "--stage", "all", "--dry-run"]
+        plan = json.loads(subprocess.check_output(command, text=True))
+        self.assertEqual(plan["ncu_targets"], [])
+        self.assertEqual(len(plan["systems_targets"]), 5)
+        self.assertEqual(plan["timed_samples"], 35712)
+        optin = json.loads(subprocess.check_output(command+["--counters", "--no-systems"], text=True))
+        self.assertEqual(len(optin["ncu_targets"]), 7)
+        self.assertEqual(optin["systems_targets"], [])
+
+    def test_compiled_resources_keep_architecture_and_missing_fields(self):
+        text = '''arch = sm_70
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _Z6selectv:
+  REG:32 STACK:8 SHARED:2048 LOCAL:0 CONSTANT[0]:400
+arch = sm_80
+ Function : _Z6selectv
+  REG:40 SHARED:0
+'''
+        rows = parse_resources(text, "test.so")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["architecture"], "sm_70")
+        self.assertEqual(rows[0]["function"], "_Z6selectv")
+        self.assertEqual(rows[0]["static_shared_bytes_per_block"], 2048)
+        self.assertEqual(rows[0]["stack_bytes_per_thread"], 8)
+        self.assertEqual(rows[1]["local_bytes_per_thread"], "")
+
+    def test_timeline_export_preserves_launch_resources_not_occupancy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/"nsys-test.sqlite"
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.executescript('''CREATE TABLE StringIds(id INTEGER, value TEXT);
+                    INSERT INTO StringIds VALUES(1, 'topk');
+                    CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(start INTEGER, end INTEGER,
+                        demangledName INTEGER, registersPerThread INTEGER, dynamicSharedMemory INTEGER);
+                    INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(1000, 3500, 1, 32, 4096);''')
+            rows, missing = kernel_records(path)
+            self.assertEqual(rows[0]["kernel"], "topk")
+            self.assertEqual(rows[0]["duration_us"], 2.5)
+            self.assertEqual(rows[0]["dynamicSharedMemory"], 4096)
+            self.assertEqual(rows[0]["staticSharedMemory"], "")
+            self.assertIn("staticSharedMemory", missing)
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute("DELETE FROM CUPTI_ACTIVITY_KIND_KERNEL")
+            with self.assertRaises(ValueError):
+                kernel_records(path)
+
+    def test_footprint_discloses_index_width_and_separates_sampler(self):
+        def tensor(elements, width):
+            return SimpleNamespace(numel=lambda: elements, element_size=lambda: width)
+        method = ExperimentMethod.__new__(ExperimentMethod)
+        method.raw_only, method.workspace_bytes = True, 0
+        method.logits = tensor(50257, 4)
+        method.raw = SimpleNamespace(scores=tensor(10,4), ids=tensor(10,8))
+        footprint = method.memory_footprint()
+        self.assertEqual(footprint["selection_output_bytes"], 120)
+        self.assertEqual(footprint["explicit_selection_bytes"], 201148)
+        self.assertEqual(footprint["sampler_buffer_bytes"], 0)
+        method.raw_only, method.workspace_bytes = False, 1000
+        method.randoms = tensor(1,4)
+        method.pipeline = SimpleNamespace(scores=tensor(10,4), ids=tensor(10,4),
+            probabilities=tensor(10,4), cdf=tensor(10,4), sampled_ids=tensor(1,4))
+        footprint = method.memory_footprint()
+        self.assertEqual(footprint["explicit_selection_bytes"], 202108)
+        self.assertEqual(footprint["sampler_buffer_bytes"], 88)
+
     def test_raw_boundary_ties_allow_different_valid_ids(self):
         raw = np.array([[5, 4, 4, -1]], np.float32)
         validate_raw(raw, [[5, 4]], np.array([[0, 2]]), 2)

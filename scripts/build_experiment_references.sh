@@ -11,3 +11,6 @@ echo "Built official RadiK reference bridge"
   --shared --cudart shared -Ithird_party/faiss \
   src/faiss_reference_api.cu -o build/libfaiss_reference.so
 echo "Built Faiss BlockSelect reference bridge"
+"${NVCC:-nvcc}" -O2 -std=c++17 -arch="${CUDA_ARCH}" \
+  src/report_device_info.cu -o build/report_device_info
+echo "Built counter-free device information query"
