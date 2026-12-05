@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
-"${NVCC:-nvcc}" -O3 -std=c++17 -arch=native -Xcompiler -fPIC \
+"${NVCC:-nvcc}" -O3 -lineinfo -std=c++17 -arch="${CUDA_ARCH:-native}" -Xcompiler -fPIC \
   --shared --cudart shared -Iinclude \
   src/full_sort.cu src/hierarchical_topk.cu src/radix_topk.cu src/sampler.cu \
   src/shared_comparison_api.cu -o build/libshared_comparison_python.so

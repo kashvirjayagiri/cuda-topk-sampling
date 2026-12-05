@@ -2,6 +2,9 @@
 
 EE 451: compare CUDA full sort, hierarchical Top-k, radix Top-k, and a PyTorch Top-k adapter, feeding a common CUDA token sampler. See the [parallel Top-k comparison](docs/topk-parallel-comparison.md) for implementation tradeoffs and available measurements. Model inference is input preparation, never part of kernel timing.
 
+**Final-report follow-up:** [V100 hypotheses, optimized references, cache experiments and Nsight commands](docs/v100-report-experiments.md).
+Request a V100 and run `python scripts/run_report_suite.py --stage smoke` from the updated checkout in your GPU JupyterLab terminal. The follow-up adds pinned Faiss BlockSelect and RadiK references; GPU validation is required before using new results.
+
 ## Dataset instructions
 
 **The real-model dataset is already collected and shared through GitHub. Teammates should clone/pull and load the saved tensors; no model download or regeneration is needed.** Start with [the CARC teammate quickstart](data/README.md#teammates-start-here-on-carc). Collection commands below are for optional regeneration.
@@ -92,7 +95,7 @@ November 6: tiny working components and agreed interfaces. November 9: independe
 
 ## Remaining work
 
-CUDA selectors, CUDA sampler, reference tests, benchmark runner, and synthetic workload generator are not implemented yet. This initial commit prepares reproducible real-model inputs. Keep the proposal's synthetic grid (V = 8192, 32768, 50000, 131072; four distributions) as separate required experiments; the real-model dataset supplements it and does not cover those vocabulary sizes.
+The selectors, shared sampler, reference tests and shared runner are implemented. The completed V100 real-logit comparison is under `results/full_experimentation_results/`. The final-report follow-up runs the synthetic grid (V = 8192, 32768, 50000, 131072; four distributions), explicit cache conditions and optimized library references; real-model data alone does not cover those vocabulary sizes.
 
 ## Full-sort CUDA baseline (Kashvi)
 
