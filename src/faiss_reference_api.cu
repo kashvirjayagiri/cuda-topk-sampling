@@ -1,6 +1,6 @@
 // Thin dispatch around unmodified MIT-licensed Faiss BlockSelect kernels.
 #include <cuda_runtime.h>
-#include <math_constants.h>
+#include <limits>
 #include <faiss/gpu/utils/BlockSelectKernel.cuh>
 
 template<int Q, int TQ>
@@ -11,7 +11,7 @@ void launch_faiss(const float* x, float* values, int* ids, int B, int V, int k,
     faiss::gpu::Tensor<float, 2, true> output(values, out_shape);
     faiss::gpu::Tensor<int, 2, true> indices(ids, out_shape);
     faiss::gpu::blockSelect<float, int, true, Q, TQ, 128><<<B, 128, 0, stream>>>(
-        input, output, indices, -CUDART_INF_F, -1, k);
+        input, output, indices, -std::numeric_limits<float>::infinity(), -1, k);
 }
 
 extern "C" int faiss_select(const float* x, float* values, int* ids,
