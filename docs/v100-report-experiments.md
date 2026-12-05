@@ -1,5 +1,66 @@
 # V100 follow-up experiments for the final report
 
+
+## Cost audit and focused default
+
+The original default was oversized for the final report. It scheduled
+**15,314,832 timed calls**: 26 datasets x 36 B/k/window cases per dataset x
+(12 graph method/scope operations + 15 eager operations) x 2 cache policies x
+3 process runs x 101 repetitions. Warm priming, correctness, CPU reference work,
+7,657,416 eviction sweeps and graph setup were additional. Each eviction touches
+64 MiB on V100. `--set full` application replay separately repeats the Python
+program for profiler counter passes. Microsecond kernels do not imply a short suite.
+
+The **focused protocol is now the default**, with **35,712 timed calls**, about
+429x fewer. This is a workload count, not a promised wall-time speedup. The old
+run log reaching `06_story` during `latency-graph-1` means it was still in the
+first of six large timing sweeps, not stuck in Nsight.
+
+| Report question | Keep | Omit by default |
+|---|---|---|
+| Does our selection compete with libraries? | All 10 real groups; B={1,32}, k={10,100}; one predetermined row window per B; 3 runs x 31 samples; 10 warmups. Graph: hierarchical/radix/torch_raw/faiss_raw. Eager: same four + radik_raw. Warm cache only. | Full sort; PyTorch/Faiss/RadiK tie-adapter timings; sampling pipelines; k=1/50; B=8; 16 synthetic datasets. |
+| Does cache state matter? | `01_everyday`, the same four B/k cases, hierarchical/radix/torch_raw, both warm/evicted, graph, 3 runs x 31 samples. | Evicting every method for every dataset. |
+| What limits the kernels? | Warm hierarchical/radix/torch_raw at (1,10) and (32,100), plus evicted hierarchical at (1,10): 7 reports. Nine selected counters and LaunchStats. | Full instruction/stall/source metrics; all external adapters; blanket Systems tracing. |
+| Is output correct? | Existing tie/extrema/partial-tile and changed-input tests; validation on every measured input. | Nothing essential. |
+
+The four B/k combinations separate batch and k effects; using only two diagonal
+points would confound them. The ten topic groups provide input variation, not
+independent timing replicates. At B=1, the default uses the first row in each
+group, chosen by a fixed rule; at B=32 it uses all rows. Qualify B=1 claims to
+those ten windows. Graph and eager runs answer different questions and stay
+separate because RadiK cannot be graph-captured. Three fresh processes check
+repeatability; 31 samples estimate each median and spread without the 101-fold
+multiplier everywhere.
+
+Reuse the existing completed 5,920-row V100 run for full-sort, k/batch scaling,
+tie-adapter and shared-sampler pipeline results. Keep its timing conditions
+separate from the new conditioned-cache study. Do not claim new external-library
+pipeline speedups, synthetic-distribution robustness, other vocabulary sizes or
+omitted B/k settings from the focused experiment.
+
+**Scope refinement:** focused H1/H4 test only B=1,k=10; H2 remains B=32,k=100.
+The analysis records the tested grid and refuses to label the broader H1/H4
+supported from an incomplete grid. Thresholds remain proposed targets, and
+were not selected based on new performance results.
+
+Stop after the focused results are stable and answer these questions. Inspect
+`timing_variability.csv` and cross-run medians; rows with `(p90-p10)/median >25%`
+are flagged for review, not automatically rejected. If a claimed 10–20% effect
+is comparable to the observed variation, rerun only that case. Add a synthetic
+stress test only for a distribution-related claim; add full stall metrics only
+for an unresolved bottleneck. Extra measurements need a specific report question.
+
+The broad suite remains available with `--protocol full`; it is **not needed
+for the current report scope**. Full counter collection requires
+`--profile-detail full`; Systems tracing requires `--systems`.
+Builds are reused only when recorded source/compiler and library hashes match.
+Each stage reports elapsed time. `--dry-run` prints the planned jobs/counts
+without creating files or allocating a GPU.
+
+If the old suite is running, interrupt the foreground command with Ctrl+C and
+keep its directory. Do not combine an incomplete sweep with complete new runs
+or present partial observations as a completed protocol.
+
 ## Request this hardware
 
 **Request one Tesla V100, preferably V100-PCIE-32GB.** The completed run at
@@ -74,7 +135,7 @@ Use the named primary method for each claim; do not choose the winner afterward.
 Common conditions: one V100, finite contiguous FP32 logits, T=1, real V=50,257,
 no model inference/transfers/allocation in graph replay, fixed addresses and
 preallocated explicit workspaces. Selection and selection+sampling are measured
-directly and separately. One call per sample; 20 warmups; 101 samples; three fresh
+directly and separately. One call per sample; 10 warmups; 31 samples; three fresh
 process runs. Within each run, compute paired speedups on identical cases, average
 log-speedups over windows, then average equally across dataset/configuration cells.
 A target is supported only if all three run-level geometric means meet it.
@@ -82,7 +143,7 @@ This is a reproducibility rule, **not a 95% confidence interval**.
 
 | ID | Falsifiable follow-up claim | Evidence / decision |
 |---|---|---|
-| **H1: useful speedup against bare PyTorch** | For B in {1,8}, k in {1,10}, warm graph replay, hierarchical selection achieves at least **1.20x** speedup over sorted bare `torch.topk` | `torch_raw / hierarchical >= 1.20` in each run's equally weighted geometric mean. Failure remains a reportable result, even if the tie-adapter speedup is large. |
+| **H1: useful speedup against bare PyTorch** | For B=1, k=10, warm graph replay, hierarchical selection achieves at least **1.20x** speedup over sorted bare `torch.topk` | `torch_raw / hierarchical >= 1.20` in each run's equally weighted geometric mean. Failure remains a reportable result, even if the tie-adapter speedup is large. |
 | **H2: crossover at larger k/batch** | At B=32, k=100, warm graph replay, radix selection is at least **1.10x** faster than hierarchical selection | `hierarchical / radix >= 1.10` per run. Secondary results show all other B/k values without moving the target. |
 | **H3: cache mechanism** | At B=1, k=10, hierarchical warm preparation reduces **whole-selector DRAM reads by at least 50%** relative to eviction; evicted latency is at least **1.10x** warm latency | Match warm/evict Nsight reports and CUDA-event rows. Counters test the traffic mechanism; timings alone cannot establish cache residency. Reprofile additional groups before generalizing beyond `01_everyday`. |
 | **H4: competitiveness with optimized selection** | For the H1 grid, hierarchical is within **25% latency** of Faiss BlockSelect | `faiss_raw / hierarchical >= 0.80` per run. Also report all raw RadiK ratios from the separate eager suite; no graph/eager pooling. |
@@ -144,15 +205,15 @@ Source: [NVIDIA Volta whitepaper](https://www.nvidia.com/content/dam/en-zz/Solut
 
 ## Experimental matrix and fairness
 
-The default suite includes all ten saved real-logit groups plus the existing
+The optional `--protocol full` suite includes all ten saved real-logit groups plus the existing
 synthetic generator: V={8192,32768,50000,131072}, normal / near-uniform / peaked /
-tie-heavy scores. B={1,8,32}, k={1,10,50,100}. Four row windows maximum per case
-keeps the follow-up manageable; `--windows all` uses all disjoint windows and
+tie-heavy scores. B={1,8,32}, k={1,10,50,100}. In that full protocol, four row windows maximum per case
+limit workload expansion; `--windows all` uses all disjoint windows and
 matches the old real-data coverage. Report the window policy. Do not count topic
 groups, windows or 101 event samples as independent GPU allocations.
 
-- **Graph:** full_sort, hierarchical, radix, torch_raw, pytorch, faiss_raw, faiss.
-- **Eager:** the same methods plus radik_raw and radik. RadiK's upstream host
+- **Full protocol, graph:** full_sort, hierarchical, radix, torch_raw, pytorch, faiss_raw, faiss.
+- **Full protocol, eager:** the same methods plus radik_raw and radik. RadiK's upstream host
   synchronization and transfers remain included, as do eager dispatch gaps for
   all methods. Report wall timing as a secondary API diagnostic (it includes
   event/final-sync overhead); primary metric remains the CUDA-event interval.
@@ -171,10 +232,13 @@ groups, windows or 101 event samples as independent GPU allocations.
 
 ## Nsight collection and interpretation
 
-The suite profiles selection on `01_everyday` at (B=1,k=10) and (B=32,k=100), both
-cache policies, for hierarchical/radix/bare PyTorch/PyTorch adapter/bare
-Faiss/bare RadiK. This is a focused diagnostic subset, not full-grid evidence.
-It captures all kernels within the `report_target` NVTX range using `--set full`.
+The focused suite profiles selection on `01_everyday`: six warm profiles for
+hierarchical/radix/bare PyTorch at (B=1,k=10) and (B=32,k=100), plus the evicted
+hierarchical (B=1,k=10) cache control. It captures all selector kernels within
+`report_target`, collecting DRAM bytes, L2 sectors/hit rate, duration, achieved
+occupancy, SM/DRAM throughput and launch resources. This is a diagnostic subset,
+not full-grid evidence. The broader table below maps optional follow-up metrics
+as well; stall/source/instruction metrics require `--profile-detail full`.
 
 Use a **V100-compatible Nsight Compute, e.g. the CUDA-12-era 2025.2 tool**; the
 latest tool no longer supports Volta. Set `NCU`/`NSYS` to the cluster's appropriate
@@ -202,8 +266,8 @@ in Systems; Compute kernel sums alone undercount RadiK's eager API cost.
 
 If `ERR_NVGPUCTRPERM` appears, latency experiments can still run. Ask CARC staff
 whether performance-counter access can be enabled for the allocated session;
-do not report unavailable counters. The suite records profiling as incomplete
-and attempts Systems tracing independently. It does not silently claim success.
+do not report unavailable counters. The suite records profiling as incomplete. With `--systems`, it attempts
+Systems tracing independently. It does not silently claim success.
 
 Sources: [Nsight profiling/cache guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/),
 [current GPU support table](https://docs.nvidia.com/nsight-compute/ReleaseNotes/),
@@ -225,18 +289,31 @@ python -c "import torch, numpy; print(torch.__version__, torch.version.cuda); pr
 # First: build sm_70 libraries and check correctness, graph capture and basic timing.
 python scripts/run_report_suite.py --stage smoke
 
-# Main experiments: 3 process repetitions, real + synthetic, warm + evicted,
-# graph + eager; builds/checks again and generates comparison/hypothesis tables.
+# Focused report experiment: real data, selection comparisons, small cache study.
+# Reuses a matching build and generates comparison/hypothesis tables.
 python scripts/run_report_suite.py --stage latency
 
 # Separate diagnostics: requires the cluster's V100-compatible profiler tools.
 python scripts/run_report_suite.py --stage profile
 ```
 
-For one command that does all stages in order:
+For one command that runs focused timing and targeted profiling in order:
 
 ```bash
 python scripts/run_report_suite.py --stage all
+```
+
+Preview the workload without a GPU:
+
+```bash
+python scripts/run_report_suite.py --stage all --dry-run
+```
+
+Only if additional claims justify the cost:
+
+```bash
+python scripts/run_report_suite.py --protocol full --stage latency
+python scripts/run_report_suite.py --stage profile --profile-detail full --systems
 ```
 
 The script prints its unique results directory immediately. Detailed progress
@@ -267,7 +344,7 @@ with one B, k, input file and cache policy. Raw methods deliberately reject pipe
 Keep each results directory intact: `suite.json`, logs, per-run `metadata.json`,
 `summary.csv`, compressed individual samples, `paired_comparisons.csv`,
 `aggregate_comparisons.csv`, `cache_effect.csv`, `hypotheses.json`,
-`hypothesis_outcomes.md`, `.ncu-rep`, raw profiler CSVs, `profile_totals.csv`, and
+`hypothesis_outcomes.md`, `timing_variability.csv`, `.ncu-rep`, raw profiler CSVs, `profile_totals.csv`, and
 `.nsys-rep`. Metadata records source/library/input hashes and the complete environment.
 No report claims should be filled in until the V100 run succeeds.
 

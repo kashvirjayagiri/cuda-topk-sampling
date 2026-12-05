@@ -38,6 +38,9 @@ def parse_args(argv=None):
     p.add_argument("--repetitions", type=int, default=101)
     p.add_argument("--seed", type=int, default=451)
     p.add_argument("--run-id", default="1")
+    p.add_argument("--experiment", default="main", help="Separate primary and cache study comparisons")
+    p.add_argument("--scopes", nargs="+", choices=["selection", "pipeline"],
+                   default=["selection", "pipeline"])
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--library", type=Path, default=ROOT/"build/libshared_comparison_python.so")
     p.add_argument("--radik-library", type=Path, default=ROOT/"build/libradik_reference.so")
@@ -59,6 +62,8 @@ def parse_args(argv=None):
         p.error("Eviction occurs before EACH sample: use one call per sample for a cache comparison")
     if args.timing == "graph" and any(m.startswith("radik") for m in args.methods):
         p.error("Unmodified RadiK is eager-only. Compare every method in eager mode in that run.")
+    if args.scopes == ["pipeline"] and any(m.endswith("_raw") for m in args.methods):
+        p.error("Raw methods cannot be measured with pipeline-only scope")
     if args.profile:
         if any(len(getattr(args, key)) != 1 for key in ("methods", "batch_sizes", "k", "cache")):
             p.error("Profiling requires exactly one method, B, k and cache policy")
@@ -67,6 +72,11 @@ def parse_args(argv=None):
         if args.methods[0].endswith("_raw") and args.scope == "pipeline":
             p.error("Raw selection has no canonical pipeline")
     return args
+
+
+def method_scopes(args, method):
+    requested = [args.scope] if args.profile else args.scopes
+    return tuple(scope for scope in method.scopes if scope in requested)
 
 
 def inputs(args, files):
@@ -94,7 +104,7 @@ def preflight(args, library, radik, stream):
         methods = make_methods(args, library, radik, x, uniforms, k, stream)
         for method in methods.values():
             ops = {scope: TimedCall(method, method.operation(scope), stream, args.timing, 1)
-                   for scope in method.scopes}
+                   for scope in method_scopes(args, method)}
             for changed in (raw, raw[:, ::-1].copy()):
                 x.copy_(torch.from_numpy(changed))
                 expected = sliced_reference(reference_table(changed, [k], [1.])[k, 1.], 0, len(raw), u)
@@ -133,8 +143,9 @@ def run(args):
                 torch_cuda=torch.version.cuda, python=sys.version, references=reference_versions(),
                 native_versions=library.versions(), git_commit=command("git", "rev-parse", "HEAD"),
                 git_status=command("git", "status", "--porcelain"),
-                nvidia_smi=command("nvidia-smi", "-q"), nvcc=command("nvcc", "--version"),
-                pip_freeze=command(sys.executable, "-m", "pip", "freeze"),
+                nvidia_smi=command("nvidia-smi", "-q") if not args.profile else None,
+                nvcc=command("nvcc", "--version") if not args.profile else None,
+                pip_freeze=command(sys.executable, "-m", "pip", "freeze") if not args.profile else None,
                 ncu_version=command("ncu", "--version"), nsys_version=command("nsys", "--version"),
                 inputs=[dict(path=str(p), sha256=sha256(p)) for p in files],
                 source_sha256={str(p.relative_to(ROOT)): sha256(p) for folder in
@@ -163,6 +174,8 @@ def run(args):
                 writer = None
                 count = 0
                 for raw, info in inputs(args, files):
+                    if args.profile:
+                        raw = raw[:args.batch_sizes[0]]
                     refs = reference_table(raw, args.k, [1.])
                     u_all = shared_randoms(refs, len(raw), 451, info["source_sha256"])
                     for B in args.batch_sizes:
@@ -173,7 +186,7 @@ def run(args):
                             methods = make_methods(args, library, radik, x, u_gpu, k, stream)
                             operations = {(name, scope): TimedCall(method, method.operation(scope),
                                 stream, args.timing, args.calls_per_sample)
-                                for name, method in methods.items() for scope in method.scopes}
+                                for name, method in methods.items() for scope in method_scopes(args, method)}
                             for start in starts:
                                 window, u = raw[start:start+B].copy(), u_all[start:start+B].copy()
                                 x.copy_(torch.from_numpy(window))
@@ -184,7 +197,7 @@ def run(args):
                                 case = dict(dataset=info["name"], kind=info["kind"],
                                     distribution=info["distribution"], source_sha256=info["source_sha256"],
                                     B=B, V=raw.shape[1], k=k, row_start=start, run_id=args.run_id,
-                                    timing=args.timing, calls=args.calls_per_sample,
+                                    timing=args.timing, calls=args.calls_per_sample, experiment=args.experiment,
                                     input_bytes=window.nbytes, l2_bytes=l2)
                                 if args.profile:
                                     name, policy = args.methods[0], args.cache[0]
@@ -222,9 +235,13 @@ def run(args):
                                             if method.raw_only:
                                                 from experiment_methods import validate_raw
                                                 validate_raw(window, method.raw.scores.cpu().numpy(),
-                                                             method.raw.ids.cpu().numpy(), k)
+                                                             method.raw.ids.cpu().numpy(), k, expected["scores"])
                                             else:
                                                 from shared_comparison_utils import validate_output, assert_unchanged
+                                                # Selection-only timing leaves sampler buffers stale. Validate
+                                                # using the LAST timed selection, with sampler work outside timing.
+                                                method.pipeline.sample()
+                                                stream.synchronize()
                                                 validate_output(expected, method.pipeline.snapshot(), u)
                                         from shared_comparison_utils import assert_unchanged
                                         assert_unchanged(x.cpu().numpy(), window, "Timed input")

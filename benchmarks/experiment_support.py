@@ -26,7 +26,7 @@ def validate_method(method, expected, raw, u, stream, operation=None, scope="pip
         (operation or method.raw.select)()
         stream.synchronize()
         validate_raw(raw, method.raw.scores.cpu().numpy(), method.raw.ids.cpu().numpy(),
-                     method.raw.k)
+                     method.raw.k, expected["scores"])
     else:
         (operation or method.pipeline.pipeline)()
         if operation is not None and scope == "selection":

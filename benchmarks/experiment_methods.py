@@ -62,7 +62,7 @@ class RawSelector:
                 raise RuntimeError(f"Faiss CUDA error {status}")
 
 
-def validate_raw(raw, scores, ids, k):
+def validate_raw(raw, scores, ids, k, expected_scores=None):
     """Allow any boundary-tie IDs, but require exact sorted values and valid unique IDs."""
     raw, scores, ids = np.asarray(raw), np.asarray(scores), np.asarray(ids)
     if scores.shape != (len(raw), k) or ids.shape != scores.shape:
@@ -71,7 +71,9 @@ def validate_raw(raw, scores, ids, k):
         raise ValueError("Invalid raw Top-k original IDs")
     if any(len(set(row.tolist())) != k for row in ids):
         raise ValueError("Duplicate raw Top-k IDs")
-    expected = -np.sort(-raw, axis=1)[:, :k]
+    # The runner already has an independent CPU-sort answer for this window.
+    # Reuse it instead of sorting all B*V inputs again for every raw backend.
+    expected = -np.sort(-raw, axis=1)[:, :k] if expected_scores is None else expected_scores
     if not np.array_equal(scores, expected):
         raise ValueError("Incorrect sorted raw Top-k scores")
     if not np.array_equal(scores, np.take_along_axis(raw, ids, axis=1)):
